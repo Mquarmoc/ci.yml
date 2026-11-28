@@ -88,11 +88,67 @@ def _event_payload() -> dict[str, JsonValue]:
     return payload if isinstance(payload, dict) else {}
 
 
+REMOTE_ENV = "CI_LINT_GATE_REMOTE"
+REMOTE_TOOL_ENV = "CI_LINT_GATE_REMOTE_TOOL"
+_REMOTE_OFF = {"", "0", "off", "local", "false", "no"}
+_REMOTE_TOOL = Path("gh-runner") / "scripts" / "remote-gate.py"
+
+
+def _remote_tool(repo: Path) -> Path | None:
+    """forge-ci/gh-runner's remote-gate.py: $CI_LINT_GATE_REMOTE_TOOL, else a
+    gh-runner checkout beside this repository's main checkout (worktrees
+    resolve through the shared git dir)."""
+    explicit = os.environ.get(REMOTE_TOOL_ENV, "").strip()
+    if explicit:
+        path = Path(explicit).expanduser()
+        return path if path.is_file() else None
+    roots = [repo.parent]
+    try:
+        common = Path(_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        roots.append(common.parent.parent)
+    except GitError:
+        pass
+    for root in roots:
+        if (root / _REMOTE_TOOL).is_file():
+            return root / _REMOTE_TOOL
+    return None
+
+
+def _run_remote(repo: Path, host: str, args: argparse.Namespace) -> int:
+    """Opt-in: run this gate on a fleet host through gh-runner's remote-gate.py,
+    which runs the same pinned `ci-lint local-gate run` there and resets the
+    local branch to the attested head it returns (gh-runner#344)."""
+    flags = [name for name in ("no_stamp", "force", "no_cache", "serial_heavy") if getattr(args, name)]
+    if flags:
+        print(f"ci-lint local-gate run: {REMOTE_ENV}={host} does not support "
+              + ", ".join("--" + f.replace("_", "-") for f in flags)
+              + f"; unset {REMOTE_ENV} to run locally", file=sys.stderr)
+        return 2
+    tool = _remote_tool(repo)
+    if tool is None:
+        print(f"ci-lint local-gate run: {REMOTE_ENV}={host} needs forge-ci/gh-runner's "
+              f"scripts/remote-gate.py; set {REMOTE_TOOL_ENV} to its path or check out "
+              "gh-runner beside this repository", file=sys.stderr)
+        return 2
+    env = {k: v for k, v in os.environ.items() if k not in (REMOTE_ENV, REMOTE_TOOL_ENV)}
+    print(f"ci-lint local-gate run: delegating to {host} via {tool}", file=sys.stderr, flush=True)
+    try:
+        result = subprocess.run(["uv", "run", "--no-project", "python", str(tool), host, str(repo)],
+                                env=env, check=False)
+    except OSError as err:
+        print(f"ci-lint local-gate run: cannot start remote-gate: {err}", file=sys.stderr)
+        return 2
+    return 0 if result.returncode == 0 else 1
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     repo = Path(args.repo).resolve()
     config = _config(repo, "run")
     if config is None:
         return 2
+    host = os.environ.get(REMOTE_ENV, "").strip()
+    if host.lower() not in _REMOTE_OFF:
+        return _run_remote(repo, host, args)
     outcome = run_gate(repo, config, stamp=not args.no_stamp, force=args.force,
                        use_cache=not args.no_cache, serial_heavy=args.serial_heavy)
     print(outcome.message, file=sys.stderr if outcome.exit_code else sys.stdout)
