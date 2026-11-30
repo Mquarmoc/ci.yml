@@ -8,6 +8,8 @@ from ci_lint.attestations import make
 from ci_lint.proc import run_captured
 from ci_lint.python_attestation import check_gate_020, python_changed, require_python_attestation
 
+STANDARD_GATES = ("python/all/basedpyright", "python/all/ruff-check", "python/all/ruff-format")
+
 
 class PythonAttestationTests(TestCase):
     def setUp(self) -> None:
@@ -44,7 +46,19 @@ class PythonAttestationTests(TestCase):
         skipped = self.stamp("python/all/unchanged", "py-static")
         self.assertIsNotNone(require_python_attestation(self.root, self.base, skipped))
         attested = self.stamp()
-        self.assertIsNone(require_python_attestation(self.root, self.base, attested))
+        self.assertIsNotNone(require_python_attestation(self.root, self.base, attested))
+        proofs = [
+            make(gate, tree=self.git("rev-parse", "HEAD^{tree}"), parents=(self.base,),
+                 lane="py-static", key="", via="run", secs=1).trailer()
+            for gate in STANDARD_GATES
+        ]
+        for count in (2, 3):
+            self.git("commit", "--amend", "-qm", "Python change\n\n" + "\n".join(proofs[:count]))
+            error = require_python_attestation(self.root, self.base, self.git("rev-parse", "HEAD"))
+            if count == 2:
+                self.assertIsNotNone(error)
+            else:
+                self.assertIsNone(error)
         (self.root / "app.py").write_text("x = 3\n", encoding="utf-8")
         self.git("commit", "--amend", "--no-edit", "-aq")
         self.assertIsNotNone(require_python_attestation(self.root, self.base, self.git("rev-parse", "HEAD")))
@@ -60,4 +74,8 @@ class PythonAttestationTests(TestCase):
         self.commit("push", "prooft --push\n")
         self.assertEqual([finding.rule for finding in check_gate_020(self.root)], ["GATE-020"])
         self.commit("ci-attestations.yml", "version: 1\ngates:\n  python/all/lint: {lane: py-static}\n")
+        self.assertEqual([finding.rule for finding in check_gate_020(self.root)], ["GATE-020"])
+        self.commit("ci-attestations.yml", "version: 1\ngates:\n" + "".join(
+            f"  {gate}: {{lane: py-static}}\n" for gate in STANDARD_GATES
+        ))
         self.assertEqual(check_gate_020(self.root), [])
