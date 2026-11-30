@@ -1109,11 +1109,16 @@ A test that only runs when something names it -- a script with a `__main__` entr
 ## Attest Python lint on a Python change (GATE-020)
 
 Repositories with tracked Python sources and a prooft `./push` declare
-`python/all/lint: {lane: py-static}`. Run the repository's Python lint
-suite before recording the gate when the head differs from the merge base
-in Python sources, stubs, lint configuration, or the Python lint ratchet
-baseline. Record the proof for the exact head tree and parents. An unchanged
-lane can record `python/all/unchanged: {lane: py-static}` separately.
+three gates in lane `py-static` and run their checks when Python sources,
+stubs, Python lint configuration, or the basedpyright baseline differ from
+the merge base.
+
+- `python/all/basedpyright` records passing basedpyright type checks.
+- `python/all/ruff-check` records passing `ruff check` with the `I` (isort) rule family enabled.
+- `python/all/ruff-format` records passing `ruff format --check`.
+
+Record all three proofs for the same exact head tree and parents. A lane
+with no Python input changes can record `python/all/unchanged` separately.
 
 Enforced by ci-lint's static push contract and same-repository PR admission
 in `local-gate verify`. A prooft verifier that replaces that command calls
