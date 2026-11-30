@@ -1105,3 +1105,19 @@ A test that only runs when something names it -- a script with a `__main__` entr
 ## pool-select bounds min-idle and bypasses expire (GEN-034)
 
 `actions/pool-select` routes a job to hosted runners whenever the pool lacks `min-idle` idle runners, so a large `min-idle` silently turns the pool off for every job, and a repository variable that empties `labels` does the same with no reason, owner or expiry. The action therefore rejects a `min-idle` above `max-min-idle` (default 4; an input, so fleet policy can move it) and fails the step instead of falling back. The deliberate off-switch is a bypass: `bypass-reason` plus `bypass-until` (RFC 3339 with an offset). A bypass missing either, or with an unparsable expiry, is an error; an expired bypass is ignored and reported. The decision, reason and expiry appear in the step summary. A Signal report of the same data waits for the routing API (P1.5, forge-ci/gh-runner#312). A Signal or pool outage still falls back to hosted, as before.
+
+## Attest Python lint on a Python change (GATE-020)
+
+Repositories with tracked Python sources and a prooft `./push` declare
+`python/all/lint: {lane: py-static}`. Run the repository's Python lint
+suite before recording the gate when the head differs from the merge base
+in Python sources, stubs, lint configuration, or the Python lint ratchet
+baseline. Record the proof for the exact head tree and parents. An unchanged
+lane can record `python/all/unchanged: {lane: py-static}` separately.
+
+Enforced by ci-lint's static push contract and same-repository PR admission
+in `local-gate verify`. A prooft verifier that replaces that command calls
+`ci_lint.python_attestation.require_python_attestation` with the trusted base
+and exact PR head before admitting the proof. An unchanged declaration cannot
+satisfy a Python change. Forks, pushes to the default branch and releases
+continue to validate independently.
