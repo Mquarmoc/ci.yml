@@ -24,6 +24,8 @@ from datetime import datetime, timezone
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from ci_lint.python_attestation import require_python_attestation
+from ci_lint.proc import run_captured
 from ci_lint.hosted_attestations import job_decisions as _job_decisions, trust_input
 from ci_lint.attestations import output_name as attestation_output_name
 from ci_lint.cargo_messages import JsonValue
@@ -187,6 +189,15 @@ def _cmd_push(args: argparse.Namespace) -> int:
     return outcome.exit_code
 
 
+def _python_push_error(repo: Path, base: str, head: str) -> str | None:
+    if not run_captured(["git", "cat-file", "-e", f"{base}:push"], cwd=repo).ok:
+        return None
+    try:
+        return require_python_attestation(repo, base, head)
+    except ValueError as exc:
+        return str(exc)
+
+
 def _verify_policy(repo: Path, config: GateConfig, inp: TrustInput, *,
                    author: str | None, local_replay: bool) -> VerifyOutcome:
     if local_replay:
@@ -207,6 +218,10 @@ def _verify_policy(repo: Path, config: GateConfig, inp: TrustInput, *,
         # Initial enrollment can have no base declaration. Once adopted, a
         # head cannot weaken mode or exemptions; the base owns both policies.
         config = base_policy.config or config
+        if inp.head_repo and inp.head_repo == inp.base_repo:
+            error = _python_push_error(repo, inp.base_sha, inp.head_sha)
+            if error:
+                return VerifyOutcome(1, False, "python-lint-unverified", error)
     return verify(repo, config, sha=inp.head_sha, event=inp.event, author=author)
 
 
