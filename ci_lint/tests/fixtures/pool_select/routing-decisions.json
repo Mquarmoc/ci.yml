@@ -1,0 +1,7 @@
+[
+  {"repo":"obs-rust/obs-studio","ref":"refs/heads/main","event":"push","labels":["obs-ubuntu-2604"],"job":"build","target":"dell","reason":"granted"},
+  {"repo":"obs-rust/obs-studio","ref":"refs/heads/main","event":"push","labels":["linux"],"job":"ambiguous","target":"hosted","reason":"ambiguous_lane"},
+  {"repo":"obs-rust/obs-studio","ref":"refs/heads/main","event":"push","labels":["windows"],"job":"unsupported","target":"hosted","reason":"unsupported_labels"},
+  {"repo":"obs-rust/obs-studio","ref":"refs/pull/2/merge","event":"pull_request","labels":["obs-ubuntu-2604"],"job":"fork","target":"hosted","reason":"pull_request_not_allowed"},
+  {"repo":"obs-rust/obs-studio","ref":"refs/heads/main","event":"pull_request_target","labels":["obs-ubuntu-2604"],"job":"target","target":"hosted","reason":"pull_request_target"}
+]

@@ -6,7 +6,8 @@
 """Route a job to the shared self-hosted pool when it has idle capacity.
 
 Ported and generalized from obs-rust/obs-studio `ci/select_mq_runner.py`.
-Capacity comes from one of two sources:
+With source=route, Signal decides using the job's GitHub OIDC identity.
+The legacy capacity probes remain available for consumers on older wiring:
 
 - `signal` (the default with no token): the tokenless read-only pool status
   `GET https://signal.forge-ci.com/v1/pool?org=<owner>` (schema
@@ -47,11 +48,11 @@ import os
 import re
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TypeAlias
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 
@@ -70,7 +71,9 @@ PR_EVENTS = frozenset({"pull_request", "pull_request_target"})
 MODES = frozenset({"", "idle", "prefer"})
 SOURCES = frozenset({"", "auto", "signal", "github"})
 DEFAULT_STATUS_URL = "https://signal.forge-ci.com/v1/pool"
-LEDGER_URL = "https://signal.forge-ci.com/v1/lease"
+SIGNAL_ORIGIN = "https://signal.forge-ci.com"
+LEDGER_URL = f"{SIGNAL_ORIGIN}/v1/lease"
+ROUTE_URL = f"{SIGNAL_ORIGIN}/v2/route"
 LEDGER_AUDIENCE = "signal.forge-ci.com"
 # Keep the selector within its two-minute job and the ledger's 120-second lease.
 LEASE_WAIT_SECONDS = 90
@@ -119,6 +122,7 @@ class Settings:
     max_min_idle: str = ""
     bypass_reason: str = ""
     bypass_until: str = ""
+    git_ref: str = ""
 
 
 @dataclass(frozen=True)
@@ -127,6 +131,7 @@ class Decision:
     pool: bool
     reason: str
     note: str = ""  # bypass context shown on the run page (reason and expiry)
+    record_url: str = ""
 
 
 @dataclass(frozen=True)
@@ -478,7 +483,9 @@ def probe(fetch: Fetch, settings: Settings, labels: list[str], fallback: str) ->
 def select(settings: Settings, fetch: Fetch, now: Callable[[], datetime] = utc_now) -> Decision:
     """Return the runs-on decision. Only an invalid policy input raises (ConfigError)."""
     fallback = fallback_json(settings.fallback)
-    check_min_idle_bound(settings)
+    route = settings.source.strip().casefold() == "route"
+    if not route:
+        check_min_idle_bound(settings)
     bypass = parse_bypass(settings)
     note = ""
     if bypass is not None:
@@ -489,12 +496,8 @@ def select(settings: Settings, fetch: Fetch, now: Callable[[], datetime] = utc_n
             return Decision(fallback, False, f"bypass active: {shown}", note)
         note = f"Bypass expired and ignored: {shown}"
         warning(f"bypass expired, ignoring it: {shown}")
-    decision = probe_decision(settings, fetch, fallback)
-    return replace_note(decision, note)
-
-
-def replace_note(decision: Decision, note: str) -> Decision:
-    return Decision(decision.runs_on, decision.pool, decision.reason, note)
+    decision = route_runner(settings, fetch, fallback) if route else probe_decision(settings, fetch, fallback)
+    return replace(decision, note=note)
 
 
 def probe_decision(settings: Settings, fetch: Fetch, fallback: str) -> Decision:
@@ -549,6 +552,46 @@ def lease_identity(settings: Settings, fetch: Fetch) -> str:
     if not isinstance(token, str) or not token:
         raise ProbeError("GitHub OIDC response did not contain an identity")
     return token
+
+
+def route_runner(settings: Settings, fetch: Fetch, fallback: str) -> Decision:
+    """Ask Signal once. Its OIDC admission and routing policy govern the decision."""
+    if not settings.oidc_token or not settings.lease_job:
+        return Decision(fallback, False, "route_identity_missing")
+    try:
+        body: dict[str, JsonValue] = {
+            "repo": settings.repository,
+            "ref": settings.git_ref,
+            "event": settings.event,
+            "labels": parse_labels(settings.labels),
+            "job": settings.lease_job,
+        }
+        token = lease_identity(settings, fetch)
+        decision = route_response(lease_post(ROUTE_URL, token, body, API_TIMEOUT))
+    except (OSError, ValueError, ProbeError) as error:
+        timeout = isinstance(error, TimeoutError) or (
+            isinstance(error, URLError) and isinstance(error.reason, TimeoutError)
+        )
+        warning(f"{describe_error(error)}; using hosted runners")
+        return Decision(fallback, False, "signal_timeout" if timeout else "signal_route_failed")
+    if re.fullmatch(r"[0-9]+", settings.run_id):
+        decision = replace(decision, record_url=f"{SIGNAL_ORIGIN}/v2/decisions/{settings.run_id}")
+    return decision
+
+
+def route_response(response: JsonValue) -> Decision:
+    if not isinstance(response, dict):
+        raise ProbeError("invalid Signal route response")
+    target, reason, labels = response.get("target"), response.get("reason"), response.get("runs_on")
+    if target not in ("dell", "hosted") or not isinstance(reason, str) or not re.fullmatch(r"[a-z0-9_]+", reason):
+        raise ProbeError("invalid Signal target or reason")
+    if not isinstance(labels, list) or not labels or not all(isinstance(label, str) and label for label in labels):
+        raise ProbeError("invalid Signal runner labels")
+    if target == "dell":
+        lease = response.get("lease_id")
+        if not isinstance(lease, str) or not LEASE_ID.fullmatch(lease) or labels != ["self-hosted", f"lease-{lease}"]:
+            raise ProbeError("invalid Signal reservation")
+    return Decision(compact(labels), target == "dell", reason)
 
 
 def reserve_runner(
@@ -622,6 +665,7 @@ def settings_from_env(env: dict[str, str]) -> Settings:
         lease_job=env.get("POOL_LEASE_JOB", "").strip() or env.get("GITHUB_JOB", ""),
         run_id=env.get("GITHUB_RUN_ID", ""),
         run_attempt=env.get("GITHUB_RUN_ATTEMPT", ""),
+        git_ref=env.get("GITHUB_REF", ""),
         oidc_url=env.get("ACTIONS_ID_TOKEN_REQUEST_URL", ""),
         oidc_token=env.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", ""),
     )
@@ -646,6 +690,8 @@ def publish(decision: Decision, env: dict[str, str]) -> int:
         warning("could not write step outputs")
         return 1
     summary = f"### Runner pool selection\n\nSelected **{selected}** (`{decision.runs_on}`): {decision.reason}.\n"
+    if decision.record_url:
+        summary += f"\n[Signal decision record]({decision.record_url}) (operator access).\n"
     if decision.note:
         summary += f"\n{decision.note}\n"
     if not append(env.get("GITHUB_STEP_SUMMARY", ""), summary):

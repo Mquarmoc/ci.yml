@@ -12,7 +12,9 @@ import tempfile
 import unittest
 from dataclasses import replace
 from datetime import datetime, timezone
+from hashlib import sha256
 from pathlib import Path
+from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 
 SCRIPT = Path(__file__).resolve().parents[2] / "actions" / "pool-select" / "select_pool.py"
@@ -739,3 +741,67 @@ class ActionWiresPolicyInputs(unittest.TestCase):
         self.assertIn("POOL_BYPASS_UNTIL: ${{ inputs.bypass-until }}", action)
         self.assertIn("steps.select.outputs.config-error == 'true'", action)
         self.assertIn("steps.select.outputs.config-error != 'true'", action)
+
+
+class RouteSelection(unittest.TestCase):
+    def route(self, case, response):
+        env = {
+            "POOL_SOURCE": "route",
+            "POOL_LABELS": json.dumps(case["labels"]),
+            "POOL_MIN_IDLE": "99",
+            "GITHUB_REPOSITORY": case["repo"],
+            "GITHUB_REF": case["ref"],
+            "GITHUB_EVENT_NAME": case["event"],
+            "POOL_LEASE_JOB": case["job"],
+            "GITHUB_RUN_ID": "12345",
+            "ACTIONS_ID_TOKEN_REQUEST_URL": "https://runner.actions.githubusercontent.com/token?api-version=2",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN": "request-token",
+        }
+        oidc_response = io.BytesIO(b'{"value":"job-identity"}')
+        with patch.object(sp, "urlopen", side_effect=[oidc_response, response]) as request:
+            decision = sp.select(sp.settings_from_env(env), sp.github_fetch)
+
+        oidc, route = request.call_args_list
+        self.assertIn("audience=signal.forge-ci.com", oidc.args[0].full_url)
+        self.assertEqual(oidc.args[0].get_header("Authorization"), "Bearer request-token")
+        self.assertEqual(route.args[0].full_url, "https://signal.forge-ci.com/v2/route")
+        self.assertEqual(route.args[0].get_method(), "POST")
+        self.assertEqual(route.args[0].get_header("Authorization"), "Bearer job-identity")
+        self.assertEqual(json.loads(route.args[0].data),
+                         {key: case[key] for key in ("repo", "ref", "event", "labels", "job")})
+        self.assertEqual(route.kwargs["timeout"], 3)
+        return decision
+
+    def test_shared_signal_routing_table(self):
+        # Exact bytes from Signal ed51bdbe53ad38c8bbed27118db12dcc777886ee,
+        # proto/fixtures/routing-decisions.json, also used by its ledger HTTP test.
+        fixture = (Path(__file__).parent / "fixtures/pool_select/routing-decisions.json").read_bytes()
+        self.assertEqual(sha256(fixture).hexdigest(),
+                         "2b785a89f680f4fd14c4f5e6d3229e9a3d6c5ca5b5275a8ac94294eaf476e363")
+        lease_id = "a" * 24
+        for case in json.loads(fixture):
+            with self.subTest(job=case["job"]):
+                dell = case["target"] == "dell"
+                labels = ["self-hosted", f"lease-{lease_id}"] if dell else ["ubuntu-latest"]
+                response = dict(target=case["target"], reason=case["reason"], runs_on=labels,
+                                policy_hash="fixture", ttl_s=120 if dell else 0)
+                if dell:
+                    response["lease_id"] = lease_id
+                decision = self.route(case, io.BytesIO(json.dumps(response).encode()))
+                self.assertEqual(json.loads(decision.runs_on), labels)
+                self.assertEqual(decision.pool, dell)
+                self.assertEqual(decision.reason, case["reason"])
+                with tempfile.TemporaryDirectory() as directory:
+                    summary = Path(directory) / "summary"
+                    sp.publish(decision, {"GITHUB_STEP_SUMMARY": str(summary),
+                                          "GITHUB_OUTPUT": str(Path(directory) / "output")})
+                    self.assertIn(case["reason"], summary.read_text(encoding="utf-8"))
+                    self.assertIn("https://signal.forge-ci.com/v2/decisions/12345",
+                                  summary.read_text(encoding="utf-8"))
+
+    def test_signal_timeout_falls_back_without_retry(self):
+        case = dict(repo="owner/repo", ref="refs/heads/main", event="push", labels=["linux"], job="test")
+        decision = self.route(case, TimeoutError())
+        self.assertFalse(decision.pool)
+        self.assertEqual(json.loads(decision.runs_on), "ubuntu-latest")
+        self.assertEqual(decision.reason, "signal_timeout")
