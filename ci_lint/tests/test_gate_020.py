@@ -72,6 +72,8 @@ class PythonAttestationTests(TestCase):
 
     def test_push_contract_requires_declaration(self) -> None:
         self.commit("push", "prooft --push\n")
+        self.commit("pyproject.toml", "[tool.basedpyright]\n[tool.ruff.lint]\nselect = ['I']\n")
+        self.commit("lint", "uv run basedpyright\nuv run ruff check .\nuv run ruff format --check .\n")
         self.assertEqual([finding.rule for finding in check_gate_020(self.root)], ["GATE-020"])
         self.commit("ci-attestations.yml", "version: 1\ngates:\n  python/all/lint: {lane: py-static}\n")
         self.assertEqual([finding.rule for finding in check_gate_020(self.root)], ["GATE-020"])
@@ -79,3 +81,24 @@ class PythonAttestationTests(TestCase):
             f"  {gate}: {{lane: py-static}}\n" for gate in STANDARD_GATES
         ))
         self.assertEqual(check_gate_020(self.root), [])
+
+    def test_python_repo_needs_config_and_receipts_without_root_push(self) -> None:
+        findings = check_gate_020(self.root)
+        self.assertTrue(any("basedpyright configuration" in f.message for f in findings))
+        self.assertTrue(any(f.path == "ci-attestations.yml" for f in findings))
+
+    def test_detects_legacy_commands_but_not_inactive_dependencies(self) -> None:
+        self.commit("pyproject.toml", "[tool.basedpyright]\n[tool.ruff.lint]\nselect = ['I']\n"
+                    "[dependency-groups]\ndev = ['mypy']\n")
+        self.commit("lint", "uv run --with pylint python -m pylint src\n"
+                    "ruff check .\nruff format --check .\nbasedpyright\n")
+        messages = " ".join(f.message for f in check_gate_020(self.root))
+        self.assertIn("primary Python lint uses pylint", messages)
+        self.assertNotIn("primary Python lint uses mypy", messages)
+
+    def test_ruff_requires_import_sorting_and_check_only_formatting(self) -> None:
+        self.commit("pyrightconfig.json", '{"typeCheckingMode": "basic"}\n')
+        self.commit("lint", "basedpyright\nruff check .\nruff format .\n")
+        messages = " ".join(f.message for f in check_gate_020(self.root))
+        self.assertIn("Ruff check with I", messages)
+        self.assertIn("Ruff format --check", messages)

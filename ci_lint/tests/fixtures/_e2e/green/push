@@ -1,0 +1,5 @@
+#!/usr/bin/env python
+import os
+import sys
+
+os.execvp("prooft", ["prooft", "--push", *sys.argv[1:]])

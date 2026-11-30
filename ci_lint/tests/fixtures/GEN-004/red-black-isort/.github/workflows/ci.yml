@@ -16,8 +16,8 @@ jobs:
     steps:
       - uses: actions/checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  # v4.1.1
       - run: python3 ci/build.py
-      - run: uv run --no-project ruff check .
+      - run: uv run --no-project ruff check --extend-select I .
       - run: uv run --no-project ruff format --check .
-      - run: uv run --no-project pylint src
+      - run: uv run --no-project basedpyright
       - run: uv run --no-project black --check .
       - run: uv run --no-project isort --check .

@@ -6,9 +6,9 @@ import subprocess
 
 
 def main() -> int:
-    subprocess.run(["ruff", "check", "."], check=True)
+    subprocess.run(["ruff", "check", "--extend-select", "I", "."], check=True)
     subprocess.run(["ruff", "format", "--check", "."], check=True)
-    subprocess.run(["pylint", "src"], check=True)
+    subprocess.run(["basedpyright"], check=True)
     return 0
 
 

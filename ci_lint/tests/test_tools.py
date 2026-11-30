@@ -125,12 +125,12 @@ class ToolFixtureTest(unittest.TestCase):
         ci = load_ci_toml(repo).ci
         self.assertNotIn("CACHE-009", [f.rule for f in check_cache_009(ci, repo)])
 
-    def test_gen_004_fast_job_missing_ruff_pylint(self) -> None:
+    def test_gen_004_fast_job_missing_standard_python_lint(self) -> None:
         findings = check_gen_004(fixture("GEN-004", "red"))
         self.assertIn("GEN-004", [f.rule for f in findings])
         self.assertTrue(all(f.status == Status.VIOLATION for f in findings))
 
-    def test_gen_004_fast_job_runs_ruff_and_pylint_directly(self) -> None:
+    def test_gen_004_fast_job_runs_ruff_and_basedpyright_directly(self) -> None:
         findings = check_gen_004(fixture("GEN-004", "green"))
         self.assertEqual([], findings)
 
@@ -158,7 +158,7 @@ class ToolFixtureTest(unittest.TestCase):
 
     def test_gen_004_accepts_the_plan_required_lint_job(self) -> None:
         """forge-ci/ghd#41, zackees/template-python-rust-cmd#82: the local
-        gate replays jobs.fast under bosn, so Ruff/Pylint moved to the
+        gate replays jobs.fast under bosn, so Python lint moved to the
         dylint job (lint never runs under bosn, GATE-016). That job counts
         once the plan requires it: `[lint.dylint]` or `[lint] job`."""
 
@@ -170,9 +170,9 @@ class ToolFixtureTest(unittest.TestCase):
             repo = Path(tmp)
             (repo / ".github" / "workflows").mkdir(parents=True)
             (repo / "ci.py").write_text("print(1)\n", encoding="utf-8")
-            lint = ("      - run: uv run --no-project ruff check .\n"
+            lint = ("      - run: uv run --no-project ruff check --extend-select I .\n"
                     "      - run: uv run --no-project ruff format --check .\n"
-                    "      - run: uv run --no-project pylint src\n")
+                    "      - run: uv run --no-project basedpyright\n")
             for job in ("dylint", "lint"):
                 (repo / ".github" / "workflows" / "ci.yml").write_text(
                     "on: [pull_request]\njobs:\n  fast:\n    runs-on: ubuntu-24.04\n    steps:\n"

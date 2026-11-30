@@ -25,7 +25,6 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ci_lint.python_attestation import require_python_attestation
-from ci_lint.proc import run_captured
 from ci_lint.hosted_attestations import job_decisions as _job_decisions, trust_input
 from ci_lint.attestations import output_name as attestation_output_name
 from ci_lint.cargo_messages import JsonValue
@@ -190,8 +189,6 @@ def _cmd_push(args: argparse.Namespace) -> int:
 
 
 def _python_push_error(repo: Path, base: str, head: str) -> str | None:
-    if not run_captured(["git", "cat-file", "-e", f"{base}:push"], cwd=repo).ok:
-        return None
     try:
         return require_python_attestation(repo, base, head)
     except ValueError as exc:

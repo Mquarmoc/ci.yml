@@ -12,3 +12,6 @@ bundle-bins = ["demo-cli"]
 
 [tool.ruff.lint]
 select = ["E", "F", "C901", "RUF"]
+
+[tool.basedpyright]
+typeCheckingMode = "basic"
