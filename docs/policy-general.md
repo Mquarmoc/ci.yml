@@ -648,8 +648,8 @@ A local gate or `bosn.toml` violates `GATE-016` when:
    A job that calls a local reusable workflow (`uses: ./.github/workflows/x.yml`) is followed into every job of `x.yml`, and a lint-named caller (`lint-linux-x64`, which runs Clippy through `_build-target.yml`) is reported under its own name. The job violates when its id is lint-like (and not test-named), or when a `run:` step runs a lint command:
    - any of the commands in clause 3;
    - `ci.py fmt|clippy|lint|dylint|format`;
-   - `python -m <module>` where the module is lint-like (`-m ci.lint`, `-m pylint`; never `-m ci_lint`);
-   - `ruff`, `pylint`, `pyright`, `eslint`, `clang-tidy`, `rustfmt` (also via `uv run`/`uvx`/`python -m`/`npx`), but not a tool that is only being installed (`pip install ruff`, `--with ruff==x`).
+   - `python -m <module>` where the module is lint-like (`-m ci.lint`, `-m basedpyright`; never `-m ci_lint`);
+   - `ruff`, `basedpyright`, `eslint`, `clang-tidy`, `rustfmt` (also via `uv run`/`uvx`/`python -m`/`npx`), but not a tool that is only being installed (`pip install ruff`, `--with ruff==x`).
 
    A step's `if:` does not exempt it. An `ACT`-keyed guard still puts the lint step in the replayed job's definition, and the job is still the unit the gate attests. This closes the `bosn ci run --job fast` hole: forge-ci/ghd's and zackees/template-python-rust-cmd's `fast` job runs `./ci.py fmt`, `./ci.py clippy`, ruff and pylint under bosn → act. An unparseable replayed workflow is `needs_review`.
 
@@ -963,7 +963,7 @@ The **Status** column below reflects what `ci_lint` actually checks today, verif
 | `GEN-001` | No ordinary-PR `.github/workflows/ci.yml` entry point, or it lacks `on.pull_request`. | Enforced by ci-lint (static precheck) |
 | `GEN-002` | A job in `ci.yml` uses a non-Linux runner with no `if:`/matrix gate on the precheck plan's output. Resolve matrices, conditions, and reusable calls before deciding. | Enforced by ci-lint (static precheck) |
 | `GEN-003` | A profile-required check is missing, skipped, or removed without approved coverage replacement. | Enforced by ci-lint (static precheck) for the literal-`if: false` "skipped" case -- narrowed to what `ci.toml` schema 3 itself declares (`[suites.<id>].required = true`), since no fleet-wide inventory/profile registry exists yet to check "missing" against a repository's declared checks generally (issue #2); a required suite whose run command never appears in a literal `run:` line stays `needs_review`, not a pass |
-| `GEN-004` | The repository has Python sources but the Ruff (`check` + `format --check`) and Pylint invocations are missing (directly or via a tracked `ci/*.py` script) from every one of `jobs.fast` and the plan-required lint jobs (`dylint` with `[lint.dylint]`, ci.toml's `[lint] job`; their coverage is pooled), or a standalone Black/isort call remains. Applies only when the profile contains Python. | Enforced by ci-lint (static precheck) |
+| `GEN-004` | The repository has Python sources but the Ruff (`check` with `I` + `format --check`) and basedpyright invocations are missing (directly or via a tracked `ci/*.py` script) from every one of `jobs.fast` and the plan-required lint jobs (`dylint` with `[lint.dylint]`, ci.toml's `[lint] job`; their coverage is pooled), or a standalone legacy lint command remains. Applies only when the profile contains Python. | Enforced by ci-lint (static precheck) |
 | `GEN-005` | A `run:` step longer than one line, shell control syntax, a banned `shell:`, or a tracked `.sh`/`.ps1`/`.bat`/`.cmd`/shebang script file. One CMake configure (`cmake -S/-B`, `cmake --preset`), `cmake --build` or `ctest` command may span trailing-backslash continuation lines ([policy-cpp.md](policy-cpp.md), #393). | Enforced by ci-lint (static precheck) |
 | `GEN-006` | Classic branch protection's `required_status_checks.strict` is `true` with no active merge-queue ruleset covering the default branch -- every merge to the default branch forces every other open PR's required checks to restart, multiplying CI cost by concurrent-PR count. Adopted from docs/case-studies/fbuild-ci-cost.md's candidate. | Enforced by ci-lint (live audit, `ci-lint audit`) |
 | `GEN-007` | A CI trigger's `paths:` (or an equivalent common-paths list) is scoped broader than the actual blast radius of the changed code, so a large per-artifact/per-platform matrix fans out on a shared-code edit that only a representative subset can meaningfully validate. | Enforced by ci-lint (static precheck, always `needs_review` -- a static heuristic: a `pull_request`/`push` trigger with no `paths:` filter, or one that is itself a repo-wide wildcard, while a job in that workflow fans out over a >=3-entry `strategy.matrix`; confirming the blast radius genuinely doesn't need that fan-out requires reading the changed code, outside ci_lint's static scope) |
@@ -1106,23 +1106,41 @@ A test that only runs when something names it -- a script with a `__main__` entr
 
 `actions/pool-select` routes a job to hosted runners whenever the pool lacks `min-idle` idle runners, so a large `min-idle` silently turns the pool off for every job, and a repository variable that empties `labels` does the same with no reason, owner or expiry. The action therefore rejects a `min-idle` above `max-min-idle` (default 4; an input, so fleet policy can move it) and fails the step instead of falling back. The deliberate off-switch is a bypass: `bypass-reason` plus `bypass-until` (RFC 3339 with an offset). A bypass missing either, or with an unparsable expiry, is an error; an expired bypass is ignored and reported. The decision, reason and expiry appear in the step summary. A Signal report of the same data waits for the routing API (P1.5, forge-ci/gh-runner#312). A Signal or pool outage still falls back to hosted, as before.
 
-## Attest Python lint on a Python change (GATE-020)
+## Python lint and push attestation (GATE-020)
 
-Repositories with tracked Python sources and a prooft `./push` declare
-three gates in lane `py-static` and run their checks when Python sources,
-stubs, Python lint configuration, or the basedpyright baseline differ from
-the merge base.
+Every Forge CI repository with tracked Python sources or stubs uses the
+same Python lint toolchain in its lint configuration and push attestation.
 
-- `python/all/basedpyright` records passing basedpyright type checks.
-- `python/all/ruff-check` records passing `ruff check` with the `I` (isort) rule family enabled.
-- `python/all/ruff-format` records passing `ruff format --check`.
+- Run **basedpyright** with a root `[tool.basedpyright]` table or
+  `pyrightconfig.json`. Repositories may adopt basic mode and check in a
+  diagnostic baseline for existing code.
+- Run **Ruff check** with the `I` import-sorting rule family enabled in
+  Ruff configuration or on the command line.
+- Run **Ruff format --check** for Black-compatible formatting.
 
-Record all three proofs for the same exact head tree and parents. A lane
+GATE-020 looks for these commands in repository lint entry points,
+workflows, and hook configuration. It flags legacy primary lint
+invocations, including Pylint, mypy, Black, isort, Flake8, and Pyright.
+An installed dependency or dormant tool configuration alone is not an
+invocation. If lint wiring is generated or indirect, expose the commands
+in a checked-in lint entry point so the policy can inspect them.
+
+Declare the following gates in `ci-attestations.yml` with lane
+`py-static` and record their receipts after all three checks pass when
+Python sources, stubs, lint configuration, or the basedpyright baseline
+differ from the merge base.
+
+- `python/all/basedpyright`
+- `python/all/ruff-check`
+- `python/all/ruff-format`
+
+All three receipts must match the exact head tree and parents. A push
 with no Python input changes can record `python/all/unchanged` separately.
+The declaration and lint configuration checks also apply to repositories
+that have yet to adopt a push wrapper.
 
-Enforced by ci-lint's static push contract and same-repository PR admission
-in `local-gate verify`. A prooft verifier that replaces that command calls
+CI checks the receipts during same-repository PR admission in
+`local-gate verify`. A prooft verifier that replaces that command calls
 `ci_lint.python_attestation.require_python_attestation` with the trusted base
-and exact PR head before admitting the proof. An unchanged declaration cannot
-satisfy a Python change. Forks, pushes to the default branch and releases
+and exact PR head. Forks, pushes to the default branch and releases
 continue to validate independently.

@@ -13,9 +13,9 @@ a retired cache family), RUST-002 (Dylint bypasses soldr, is invoked from
 more than one job or a non-Linux job, builds cargo-dylint/dylint-link
 from source per run, or passes --workspace without --all -- round-2B's
 cargo-dylint no-op footgun), and GEN-004 (when the repo has Python
-sources, the `fast` job must run Ruff check + format --check + Pylint,
+sources, the `fast` job must run Ruff check with I, Ruff format --check, and basedpyright,
 directly or via a `ci/*.py` script it calls one level deep; standalone
-Black/isort is GEN-004 too).
+legacy checkers are GEN-004 too).
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ci_lint.finding import Finding, Status
+from ci_lint.python_toolchain import LEGACY_TOOLS, lint_command, ruff_config, ruff_import_check
 from ci_lint.repo_files import list_repo_files
 from ci_lint.schema import CiToml
 from ci_lint.workflow_scan import (
@@ -90,7 +91,7 @@ class WorkflowJob:
 
 @dataclass(frozen=True, order=True)
 class LintToolHit:
-    """A standalone Black/isort invocation found by GEN-004."""
+    """A standalone legacy Python linter invocation found by GEN-004."""
 
     kind: str
     loc: str
@@ -734,41 +735,25 @@ def check_rust_002(repo_root: Path) -> list[Finding]:  # noqa: C901
     return findings
 
 
-# ── GEN-004: Python quick checks (Ruff + Pylint, no standalone Black/isort) ──
+# ── GEN-004: Python quick checks (Ruff + basedpyright) ──
 
 _LINT_KIND_LABEL: dict[str, str] = {
-    "ruff-check": "'ruff check'",
+    "ruff-check": "'ruff check' with I",
     "ruff-format-check": "'ruff format --check'",
-    "pylint": "'pylint'",
+    "basedpyright": "'basedpyright'",
 }
 
 
-def _classify_lint_tokens(tokens: list[str]) -> str | None:
-    """`None`, or one of `"ruff-check"`/`"ruff-format-check"`/`"pylint"`/
-    `"black"`/`"isort"` -- recognizes a bare invocation, a `python3 -m
-    <tool>` invocation, or a `uv run [flags...] <tool> ...` invocation (the
-    two forms AGENTS.md's `run:` convention allows -- see the worker
-    contract's engineering rules)."""
-
-    if not tokens:
+def _classify_lint_tokens(tokens: list[str], ruff_options: dict) -> str | None:
+    command = lint_command(tokens)
+    if not command:
         return None
-    t = list(tokens)
-    if t[0] in ("python3", "python", "python3.11", "python3.12", "python3.13") and len(t) > 2 and t[1] == "-m":
-        t = t[2:]
-    elif t[0] == "uv" and "run" in t[1:]:
-        idx = next((i for i, tok in enumerate(t) if tok in ("ruff", "pylint", "black", "isort")), None)
-        t = t[idx:] if idx is not None else []
-    if not t:
-        return None
-    if t[0] == "ruff":
-        rest = t[1:]
-        if "format" in rest and "--check" in rest:
-            return "ruff-format-check"
-        if "check" in rest:
-            return "ruff-check"
-        return None
-    if t[0] in ("pylint", "black", "isort"):
-        return t[0]
+    if command[:2] == ("ruff", "format") and "--check" in command:
+        return "ruff-format-check"
+    if command[:2] == ("ruff", "check") and ruff_import_check(command, ruff_options):
+        return "ruff-check"
+    if command[0] != "ruff":
+        return command[0]
     return None
 
 
@@ -777,17 +762,18 @@ def _scan_commands_for_gen_004(  # noqa: C901
     repo_root: Path,
     *,
     found: set[str],
-    black_isort_hits: list[LintToolHit],
+    ruff_options: dict,
+    legacy_hits: list[LintToolHit],
     unresolved: list[str],
     loc: str,
     follow_scripts: bool,
 ) -> None:
     for tokens in commands:
-        kind = _classify_lint_tokens(tokens)
-        if kind in ("ruff-check", "ruff-format-check", "pylint"):
+        kind = _classify_lint_tokens(tokens, ruff_options)
+        if kind in _LINT_KIND_LABEL:
             found.add(kind)
-        elif kind in ("black", "isort"):
-            black_isort_hits.append(LintToolHit(kind, loc))
+        elif kind in LEGACY_TOOLS:
+            legacy_hits.append(LintToolHit(kind, loc))
 
         if not follow_scripts:
             continue
@@ -821,7 +807,8 @@ def _scan_commands_for_gen_004(  # noqa: C901
                 sub_commands,
                 repo_root,
                 found=found,
-                black_isort_hits=black_isort_hits,
+                ruff_options=ruff_options,
+                legacy_hits=legacy_hits,
                 unresolved=unresolved,
                 loc=f"{candidate} (called from {loc})",
                 follow_scripts=False,
@@ -830,7 +817,7 @@ def _scan_commands_for_gen_004(  # noqa: C901
 
 @dataclass(frozen=True)
 class _LintJob:
-    """A workflow job GEN-004 reads Ruff/Pylint coverage from."""
+    """A workflow job GEN-004 reads Ruff/basedpyright coverage from."""
 
     job_id: str
     path: str
@@ -838,10 +825,10 @@ class _LintJob:
 
 
 def gen_004_lint_job_ids(ci: CiToml | None) -> tuple[str, ...]:
-    """The jobs whose Ruff/Pylint count for GEN-004: `fast`, plus the
+    """The jobs whose Ruff/basedpyright count for GEN-004: `fast`, plus the
     plan-required lint jobs -- `dylint` when `[lint.dylint]` is declared and
     `[lint] job` when set. Lint never runs under bosn (GATE-016), so a repo
-    whose local gate replays `fast` runs Ruff/Pylint in its lint job."""
+    whose local gate replays `fast` runs Ruff/basedpyright in its lint job."""
 
     ids = ["fast"]
     if ci is not None and ci.lint_dylint is not None:
@@ -890,15 +877,16 @@ def check_gen_004(repo_root: Path, ci: CiToml | None = None) -> list[Finding]:  
             Finding(
                 rule="GEN-004",
                 message="repository has Python sources but no job id 'fast' exists in any workflow",
-                fix="add a job id 'fast' that runs 'ruff check', 'ruff format --check', and "
-                "'pylint' over the Python sources (directly, or via a 'ci/*.py' script it calls), "
+                fix="add a job id 'fast' that runs 'ruff check' with I, 'ruff format --check', and "
+                "'basedpyright' over the Python sources (directly, or via a 'ci/*.py' script it calls), "
                 "or run them in a plan-required lint job ('dylint', or ci.toml's [lint] job)",
             )
         ]
     fast_path = next(j.path for j in lint_jobs if j.job_id == "fast")
+    ruff_options = ruff_config(repo_root)
 
     found: set[str] = set()
-    black_isort_hits: list[LintToolHit] = []
+    legacy_hits: list[LintToolHit] = []
     unresolved: list[str] = []
     reusable: list[_LintJob] = []
     for lint_job in lint_jobs:
@@ -913,27 +901,27 @@ def check_gen_004(repo_root: Path, ci: CiToml | None = None) -> list[Finding]:  
             commands,
             repo_root,
             found=found,
-            black_isort_hits=black_isort_hits,
+            ruff_options=ruff_options,
+            legacy_hits=legacy_hits,
             unresolved=unresolved,
             loc=f"jobs.{lint_job.job_id}.steps[*] in {lint_job.path}",
             follow_scripts=True,
         )
 
     findings: list[Finding] = []
-    for hit in sorted(set(black_isort_hits)):
+    for hit in sorted(set(legacy_hits)):
         kind, loc = hit.kind, hit.loc
         findings.append(
             Finding(
                 rule="GEN-004",
                 path=fast_path,
-                message=f"{loc} invokes standalone '{kind}'; policy-general.md's GEN-004 forbids "
-                f"Black/isort once Ruff covers the same checks",
-                fix=f"remove the '{kind}' invocation ({loc}); Ruff's 'check' (import sorting "
-                "included, rule set 'I') and 'format --check' replace it",
+                message=f"{loc} invokes standalone '{kind}'; policy-general.md's GEN-004 requires "
+                "the standard Ruff and basedpyright checks",
+                fix=f"remove the '{kind}' invocation ({loc}); run basedpyright, Ruff check with I, and Ruff format --check",
             )
         )
 
-    missing = {"ruff-check", "ruff-format-check", "pylint"} - found
+    missing = set(_LINT_KIND_LABEL) - found
     if missing and reusable:
         called = ", ".join(f"jobs.{j.job_id}" for j in reusable)
         findings.append(
@@ -942,7 +930,7 @@ def check_gen_004(repo_root: Path, ci: CiToml | None = None) -> list[Finding]:  
                 path=fast_path,
                 status=Status.NEEDS_REVIEW,
                 message=f"{called} calls a reusable workflow ('uses:'); cannot statically verify its "
-                "Ruff/Pylint coverage from this file",
+                "Ruff/basedpyright coverage from this file",
                 fix=f"re-run GEN-004 against the called reusable workflow file directly, or inline {called}'s steps",
             )
         )
@@ -957,8 +945,8 @@ def check_gen_004(repo_root: Path, ci: CiToml | None = None) -> list[Finding]:  
                     message=f"{names} may be missing {missing_desc}; they also invoke "
                     f"{'; '.join(sorted(set(unresolved)))}, which could not be resolved to confirm "
                     "coverage",
-                    fix="make the Ruff/Pylint invocations directly inspectable: a literal "
-                    "'ruff check'/'ruff format --check'/'pylint' in a run: line, or a tracked "
+                    fix="make the Ruff/basedpyright invocations directly inspectable: a literal "
+                    "'ruff check' with I, 'ruff format --check', or 'basedpyright' in a run: line, or a tracked "
                     "'ci/*.py' script that calls them via a literal subprocess argv",
                 )
             )

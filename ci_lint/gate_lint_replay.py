@@ -43,7 +43,7 @@ from ci_lint.yaml_io import LoadStatus, YamlValue, load_yaml_file
 WORKFLOW_DIR = ".github/workflows"
 DEFAULT_WORKFLOW = f"{WORKFLOW_DIR}/ci.yml"
 LINT_TOOLS: frozenset[str] = frozenset(
-    {"ruff", "pylint", "pyright", "eslint", "clang-tidy", "rustfmt", "cargo-clippy", "cargo-dylint", "cargo-fmt"}
+    {"ruff", "basedpyright", "pylint", "pyright", "eslint", "clang-tidy", "rustfmt", "cargo-clippy", "cargo-dylint", "cargo-fmt"}
 )
 CI_PY_LINT: frozenset[str] = frozenset({"fmt", "clippy", "lint", "dylint", "format"})
 # A lint tool named as a package to install/fetch, not run: `pip install

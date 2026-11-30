@@ -32,9 +32,9 @@ jobs:
           ref: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
           path: ci.yml
       - run: python3 ci/build.py
-      - run: uv run --no-project ruff check .
+      - run: uv run --no-project ruff check --extend-select I .
       - run: uv run --no-project ruff format --check .
-      - run: uv run --no-project pylint src
+      - run: uv run --no-project basedpyright
       - run: soldr cargo check --locked --target x86_64-unknown-linux-gnu
       - run: soldr cargo check --locked --target x86_64-unknown-linux-musl
       - run: soldr cargo check --locked --target x86_64-pc-windows-msvc
