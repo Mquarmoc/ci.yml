@@ -1,6 +1,7 @@
 name: Self-hosted pool selection
 description: >-
-  Route a job to the shared self-hosted runner pool when matching online
+  Route a job using Signal's OIDC-authenticated decision, or use the legacy
+  capacity probes. The legacy probes select the pool when matching online
   runners are idle, and to GitHub-hosted runners otherwise. With no token it
   reads the tokenless pool status at signal.forge-ci.com; with a token it
   lists the organization's runners itself. Fork pull requests and untrusted
@@ -30,6 +31,7 @@ inputs:
       Where capacity comes from. Empty or 'auto' (default): 'github' when a
       token is given, else 'signal'. 'signal': GET status-url?org=<owner>, no
       token. 'github': list the org's runners with token (no token: hosted).
+      'route': use Signal's routing decision with GitHub OIDC.
       'lease': reserve a runner with GitHub OIDC before committing to it.
     required: false
     default: ""
@@ -38,7 +40,7 @@ inputs:
     required: false
     default: ""
   lease-job:
-    description: Stable key for the downstream job. Defaults to the selector job ID.
+    description: Stable key for the downstream job for 'route' and 'lease'. Defaults to the selector job ID.
     required: false
     default: ""
   status-url:

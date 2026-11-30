@@ -1,7 +1,6 @@
 # pool-select
 
-Sends a job to the shared self-hosted runner pool (the Dell hosts) when the
-pool has idle capacity, and to GitHub-hosted runners otherwise. Any repository
+Sends a job to the shared Dell runner pool or to GitHub-hosted runners. Any repository
 in an organization the pool serves (obs-rust, FastLED, forge-ci, talos-hq) can
 use it. It generalizes obs-rust/obs-studio's `ci/select_mq_runner.py`.
 
@@ -12,6 +11,24 @@ administrative jobs, so the routing decision does not wait in the
 organization's hosted-runner queue; unset `FORGE_QUICK_LABELS` and it runs
 hosted again.
 
+## Signal routing
+
+Set `source: route`, pass labels that identify a single Signal lane, and grant
+the selector job `id-token: write`. For multiple downstream jobs, set a distinct
+`lease-job` on each action call. The selector sends the repository, ref, event,
+labels and job key to Signal's `POST /v2/route`. Signal checks event trust and
+returns the runner labels and reason code. The job summary includes the reason
+and a link to Signal's decision history for the run (operator access).
+
+The OIDC request and Signal request each have a three-second network timeout.
+Missing credentials, request errors and invalid responses select `fallback`.
+The action makes one routing request, so a `runner_starting` decision uses the
+hosted labels Signal returned. The existing explicit, expiring bypass still
+applies. Drop `min-idle`, `mode`, `count-room` and `lease-class` when switching
+to `route`. Pin the action to a commit containing the route client.
+
+## Legacy sources
+
 With `source: lease`, the selector authenticates to the DigitalOcean broker
 using GitHub OIDC. Set `lease-class` for the build and grant the selector job
 `id-token: write`. The broker reserves capacity, then delegates the runner
@@ -20,7 +37,7 @@ GitHub reports the runner online. It falls back immediately when capacity is
 unavailable. If the broker is starting a runner, the selector waits up to 90
 seconds, then releases the reservation and selects the hosted fallback.
 
-## Decision
+### Legacy capacity decisions
 
 The action picks the pool only when all of these hold. Otherwise it picks
 `fallback`.
