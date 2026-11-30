@@ -5,7 +5,8 @@
     attest keys     --pr N --out-dir D              tiny side files + cache keys for each valid gate
     attest resolve  --family F [--pr N]             nearest ancestor cache entry to hydrate
 
-`keys` and `resolve` are the caching half: a CI step saves each valid
+`keys` and `resolve` are the RETIRED caching half (GATE-010 revision,
+2026-11-29; they warn and are no longer required by policy): a CI step saves each valid
 attestation as its own tiny cache entry (`att1-<gate>-<lineage>`), and a
 later run lists entries through the REST API (GET only) to choose which
 build cache is valid to hydrate -- the nearest ancestor commit whose
@@ -36,6 +37,21 @@ from ci_lint.github_api import GitHubApiError, default_fetch
 from ci_lint.proc import run_captured
 
 SIDE_FAMILY = "att1"
+
+_RETIRED = frozenset({"keys", "resolve"})
+
+
+def _warn_retired(command: str) -> None:
+    """GATE-010 revision (#198, 2026-11-29): the caching half is retired.
+
+    Push attests `rust/all/lint` (+ Python lint, GATE-020), so a resolver that
+    requires a test gate never matches. Kept callable for old workflows."""
+    if command in _RETIRED:
+        print(
+            f"ci-lint attest {command}: retired (GATE-010, zackees/ci.yml#198): side entries are no longer "
+            "part of the policy; restore caches by plain prefix and verify trailers with `attest verify`",
+            file=sys.stderr,
+        )
 
 
 def gate_family(gate: str, prefix: str = SIDE_FAMILY) -> str:
@@ -155,6 +171,7 @@ def _configure_context(args: argparse.Namespace) -> int | None:
 
 
 def _cmd_keys(args: argparse.Namespace) -> int:
+    _warn_retired("keys")
     contextual_exit = _configure_context(args)
     if contextual_exit is not None:
         return contextual_exit
@@ -251,6 +268,7 @@ def _list_keys(repo_slug: str, prefix: str, token: str) -> list[str]:
 
 
 def _cmd_resolve(args: argparse.Namespace) -> int:
+    _warn_retired("resolve")
     repo = Path(args.repo).resolve()
     try:
         head = _lineage(repo, args)

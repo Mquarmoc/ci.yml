@@ -8,7 +8,9 @@ Systematize the pattern of writing attestations into PR content. An attestation 
 - **Definition:** `ci-attestations.yml`, YAML with comments allowed.
 - **Transit:** compact JSON, one `Ci-Attestation:` trailer per gate.
 
-CI then skips each remote job whose gates are all attested. As a side effect it also records which commits are known good, which tells it which caches are valid to hydrate.
+CI then skips each remote job whose gates are all attested.
+
+> **Revision 2026-11-29 (owner directive, #198):** attested push gates are Clippy + Dylint (`rust/all/lint`) plus Python lint per GATE-020; other lanes were too slow to attest at push and run in CI. The side-entry caching half below (`attest keys`, `attest resolve`, `att1-*` entries, lineage-keyed hydration) is **retired** and kept only as history; trailer verification is unchanged. See [policy-general.md](policy-general.md#per-gate-attestations-gate-010) items 8-9.
 
 ## The definition: `ci-attestations.yml`
 

@@ -567,7 +567,8 @@ Measured on a 16-core host (soldr):
 
    Every lane above runs on Linux hardware with `/dev/kvm` (the `vm` rows) or without it (Wine). The proof bar does not move: release and the default branch still run the native Windows and macOS lanes, and a `vm` attestation only lets a PR skip the matching remote gate through GATE-008. aarch64 macOS has no approved non-native lane; it stays native.
 
-8. **Caching.** Valid attestations may be saved as tiny side cache entries. Cache keys carry the human-readable, ancestor-defining label `m<n>-<sha10>` (main) or `m<b>-c<k>-<sha10>-pr-<N>` (the PR tag is the fleet's existing `PR_CACHE_TAG` suffix), and `ci-lint attest resolve` hydrates the nearest attested ancestor.
+8. **Attested push gates (revision 2026-11-29, owner directive).** The push attests Clippy + Dylint through `soldr lint` (gate `rust/all/lint`), plus Python lint on a Python change per [GATE-020](#attest-python-lint-on-a-python-change-gate-020). Everything else -- tests, guards, per-target builds and tests, fmt/deps lanes -- is not attested at push: it was too slow, so it runs in CI on the self-hosted runners (GATE-019). A repository may still declare other gates; omitted ones simply run remotely (item 2).
+9. **No side entries.** Admission reads the `Ci-Attestation:` trailers straight from the commit (items 2-4); no cache entry is needed or consulted. The former caching half -- one tiny `att1-*` side cache entry per gate (`ci-lint attest keys`) and `ci-lint attest resolve` hydrating the nearest attested ancestor -- is retired: with only `rust/all/lint` attested, a resolver requiring a `.../test` gate never matches. Both commands still run for old workflows but warn. Restore build caches by plain key prefix; Actions cache scoping already keeps PR-written entries away from the default branch.
 
 ## The `./push` entry point (GATE-014)
 
