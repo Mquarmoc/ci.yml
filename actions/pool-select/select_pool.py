@@ -6,7 +6,7 @@
 """Route a job to the shared self-hosted pool when it has idle capacity.
 
 Ported and generalized from obs-rust/obs-studio `ci/select_mq_runner.py`.
-With source=route, Signal decides using the job's GitHub OIDC identity.
+Signal routing uses the job's GitHub OIDC identity and defaults to Dell-first for house organizations.
 The legacy capacity probes remain available for consumers on older wiring:
 
 - `signal` (the default with no token): the tokenless read-only pool status
@@ -76,7 +76,8 @@ LEDGER_URL = f"{SIGNAL_ORIGIN}/v1/lease"
 ROUTE_URL = f"{SIGNAL_ORIGIN}/v2/route"
 LEDGER_AUDIENCE = "signal.forge-ci.com"
 # Keep the selector within its two-minute job and the ledger's 120-second lease.
-LEASE_WAIT_SECONDS = 90
+LEASE_WAIT_SECONDS = 114
+HOUSE_OWNERS = frozenset({"fastled", "forge-ci", "obs-rust", "talos-hq"})
 LEASE_ID = re.compile(r"[0-9a-f]{24}")
 STATUS_SCHEMA = "forge-ci.pool-status"
 STATUS_VERSION = 1
@@ -277,8 +278,6 @@ def head_repository(event_path: str) -> str:
 
 def untrusted_reason(settings: Settings) -> str:
     """Why this event may not use the pool, or "" when it may."""
-    if not is_trusted_only(settings.trusted_only) or settings.event in TRUSTED_EVENTS:
-        return ""
     if settings.event == "pull_request":
         head = head_repository(settings.event_path)
         if head and head.casefold() == settings.repository.casefold():
@@ -286,7 +285,9 @@ def untrusted_reason(settings: Settings) -> str:
         return "pull request from a fork (or an unknown head repository)"
     if settings.event in PR_EVENTS:
         return f"{settings.event} is never routed to the pool"
-    return "event is not a trusted pool event"
+    if is_trusted_only(settings.trusted_only) and settings.event not in TRUSTED_EVENTS:
+        return "event is not a trusted pool event"
+    return ""
 
 
 def runner_labels(runner: dict[str, JsonValue]) -> set[str]:
@@ -483,7 +484,9 @@ def probe(fetch: Fetch, settings: Settings, labels: list[str], fallback: str) ->
 def select(settings: Settings, fetch: Fetch, now: Callable[[], datetime] = utc_now) -> Decision:
     """Return the runs-on decision. Only an invalid policy input raises (ConfigError)."""
     fallback = fallback_json(settings.fallback)
-    route = settings.source.strip().casefold() == "route"
+    source = settings.source.strip().casefold()
+    house_default = not source and settings.owner.casefold() in HOUSE_OWNERS
+    route = source == "route" or house_default
     if not route:
         check_min_idle_bound(settings)
     bypass = parse_bypass(settings)
@@ -496,6 +499,13 @@ def select(settings: Settings, fetch: Fetch, now: Callable[[], datetime] = utc_n
             return Decision(fallback, False, f"bypass active: {shown}", note)
         note = f"Bypass expired and ignored: {shown}"
         warning(f"bypass expired, ignoring it: {shown}")
+    reason = untrusted_reason(settings)
+    if reason:
+        return Decision(fallback, False, reason, note)
+    if house_default and (
+        settings.lease_job.casefold() == "ci-full" or "macos" in fallback.casefold()
+    ):
+        return Decision(fallback, False, "hosted_lane", note)
     decision = route_runner(settings, fetch, fallback) if route else probe_decision(settings, fetch, fallback)
     return replace(decision, note=note)
 
@@ -505,9 +515,6 @@ def probe_decision(settings: Settings, fetch: Fetch, fallback: str) -> Decision:
         labels = parse_labels(settings.labels)
         if not labels:
             return Decision(fallback, False, "no pool labels configured")
-        reason = untrusted_reason(settings)
-        if reason:
-            return Decision(fallback, False, reason)
         if settings.source.strip().casefold() == "lease":
             return reserve_runner(settings, fetch, fallback)
         return probe(fetch, settings, labels, fallback)
@@ -555,19 +562,22 @@ def lease_identity(settings: Settings, fetch: Fetch) -> str:
 
 
 def route_runner(settings: Settings, fetch: Fetch, fallback: str) -> Decision:
-    """Ask Signal once. Its OIDC admission and routing policy govern the decision."""
+    """Wait for a pending Dell reservation within the selector budget."""
     if not settings.oidc_token or not settings.lease_job:
         return Decision(fallback, False, "route_identity_missing")
     try:
+        labels = parse_labels(settings.labels)
+        if not labels:
+            return Decision(fallback, False, "no pool labels configured")
         body: dict[str, JsonValue] = {
             "repo": settings.repository,
             "ref": settings.git_ref,
             "event": settings.event,
-            "labels": parse_labels(settings.labels),
+            "labels": labels,
             "job": settings.lease_job,
         }
         token = lease_identity(settings, fetch)
-        decision = route_response(lease_post(ROUTE_URL, token, body, API_TIMEOUT))
+        decision = wait_for_route(token, body, fallback)
     except (OSError, ValueError, ProbeError) as error:
         timeout = isinstance(error, TimeoutError) or (
             isinstance(error, URLError) and isinstance(error.reason, TimeoutError)
@@ -577,6 +587,41 @@ def route_runner(settings: Settings, fetch: Fetch, fallback: str) -> Decision:
     if re.fullmatch(r"[0-9]+", settings.run_id):
         decision = replace(decision, record_url=f"{SIGNAL_ORIGIN}/v2/decisions/{settings.run_id}")
     return decision
+
+
+def wait_for_route(token: str, body: dict[str, JsonValue], fallback: str) -> Decision:
+    expires = time.monotonic() + LEASE_WAIT_SECONDS
+    pending = None
+    try:
+        while (remaining := expires - time.monotonic()) > 0:
+            response = lease_post(ROUTE_URL, token, body, min(API_TIMEOUT, remaining))
+            decision = route_response(response)
+            if decision.pool:
+                pending = None
+                return decision
+            if decision.reason != "runner_starting":
+                return decision
+            lease_id = response.get("lease_id") if isinstance(response, dict) else None
+            # Signal includes the ID on initial dispatch and may omit it on a repeat.
+            if lease_id is not None:
+                if not isinstance(lease_id, str) or not LEASE_ID.fullmatch(lease_id):
+                    raise ProbeError("invalid pending Signal reservation")
+                pending = lease_id
+            time.sleep(min(3, max(0, expires - time.monotonic())))
+        return Decision(fallback, False, "runner_start_timeout")
+    finally:
+        release_pending(pending, token, lease_post)
+
+
+def release_pending(
+    pending: str | None, token: str,
+    post: Callable[[str, str, dict[str, JsonValue], float], JsonValue],
+) -> None:
+    if pending is not None:
+        try:
+            post(f"{LEDGER_URL}/{pending}/release", token, {}, API_TIMEOUT)
+        except (OSError, ValueError):
+            warning("could not release pending reservation")
 
 
 def route_response(response: JsonValue) -> Decision:
@@ -634,11 +679,7 @@ def reserve_runner(
             delay(min(3, max(0, expires - clock())))
         return Decision(fallback, False, "reserved runner did not come online in time")
     finally:
-        if pending is not None:
-            try:
-                post(f"{LEDGER_URL}/{pending}/release", token, {}, API_TIMEOUT)
-            except (OSError, ValueError):
-                warning("could not release pending reservation")
+        release_pending(pending, token, post)
 
 
 def settings_from_env(env: dict[str, str]) -> Settings:
