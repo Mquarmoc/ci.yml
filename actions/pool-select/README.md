@@ -13,19 +13,32 @@ hosted again.
 
 ## Signal routing
 
-Set `source: route`, pass labels that identify a single Signal lane, and grant
-the selector job `id-token: write`. For multiple downstream jobs, set a distinct
-`lease-job` on each action call. The selector sends the repository, ref, event,
-labels and job key to Signal's `POST /v2/route`. Signal checks event trust and
-returns the runner labels and reason code. The job summary includes the reason
-and a link to Signal's decision history for the run (operator access).
+Omit `source` for Dell-first routing in FastLED, forge-ci, obs-rust and
+talos-hq. Use labels that identify one Signal lane and grant the selector
+job `id-token: write`. Set a distinct `lease-job` for each downstream job.
+Keep `ci-full` and hosted macOS on hosted runners. If a selector supplies
+their outputs, pass the actual downstream ID (`ci-full`) or the hosted
+macOS label as `fallback`. Fork PRs and `pull_request_target` stay hosted
+without calling Signal.
 
-The OIDC request and Signal request each have a three-second network timeout.
-Missing credentials, request errors and invalid responses select `fallback`.
-The action makes one routing request, so a `runner_starting` decision uses the
-hosted labels Signal returned. The existing explicit, expiring bypass still
-applies. Drop `min-idle`, `mode`, `count-room` and `lease-class` when switching
-to `route`. Pin the action to a commit containing the route client.
+The action sends the repository, ref, event, labels and job key to Signal's
+`POST /v2/route`. Signal checks admission and returns the runner labels and
+reason code, which appears in the job summary along with a link to Signal's
+decision history (operator access).
+
+Each network call has a timeout of at most three seconds. If Signal reports
+`runner_starting` with a pending reservation, the selector retries for up to
+114 seconds, leaving room for OIDC and a best-effort release within the
+two-minute selector job. If the runner is still starting, the selector
+releases the lease and reports `runner_start_timeout`. Missing credentials,
+request errors and invalid responses also select the configured hosted fallback.
+
+An explicit `source` wins. Use `route` to opt in elsewhere or `auto` to retain
+the previous capacity-probe behavior. Drop `min-idle`, `mode`, `count-room`
+and `lease-class` when switching to routing. The expiring bypass still applies.
+Bump the action SHA in each consumer before adopting the default. For
+`forge-quick` selectors, coordinate the pin with the runner image and both
+copies of the action allowlist.
 
 ## Legacy sources
 
@@ -34,7 +47,7 @@ using GitHub OIDC. Set `lease-class` for the build and grant the selector job
 `id-token: write`. The broker reserves capacity, then delegates the runner
 start to an eligible host. The selector returns the unique lease label after
 GitHub reports the runner online. It falls back immediately when capacity is
-unavailable. If the broker is starting a runner, the selector waits up to 90
+unavailable. If the broker is starting a runner, the selector waits up to 114
 seconds, then releases the reservation and selects the hosted fallback.
 
 ### Legacy capacity decisions
@@ -149,7 +162,8 @@ jobs:
     # forge-quick through the kill switch (RUN-004); e.g. FORGE_QUICK_LABELS = ["self-hosted","forge-quick"]
     runs-on: ${{ vars.FORGE_QUICK_LABELS != '' && fromJSON(vars.FORGE_QUICK_LABELS) || 'ubuntu-latest' }}
     timeout-minutes: 2
-    permissions: {}
+    permissions:
+      id-token: write
     outputs:
       runs-on: ${{ steps.select.outputs.runs-on || '"ubuntu-latest"' }}
     steps:
@@ -159,7 +173,8 @@ jobs:
         # the sha in ci_lint/data/forge_quick_allowlist.toml (below)
         uses: forge-ci/ci.yml/actions/pool-select@<40-hex sha>
         with:
-          labels: ${{ vars.FORGE_POOL_LABELS }}   # e.g. ["self-hosted","forge-pool"]
+          labels: ${{ vars.FORGE_POOL_LABELS }}   # labels that resolve to one Signal lane
+          lease-job: build
           fallback: ubuntu-latest
 
   build:

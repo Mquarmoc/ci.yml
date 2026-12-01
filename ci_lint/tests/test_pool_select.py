@@ -67,6 +67,7 @@ def settings(**overrides: str) -> sp.Settings:
         repository="FastLED/FastLED",
         owner="FastLED",
         api_url="https://api.github.com",
+        source="auto",
     )
     return replace(base, **overrides)
 
@@ -167,8 +168,8 @@ class EventTrust(unittest.TestCase):
             with self.subTest(event=event):
                 self.assertTrue(run(settings(event=event), FakeApi(page(runner(1))))[0].pool)
 
-    def test_trusted_only_false_allows_any_event(self) -> None:
-        self.assertTrue(self._pr_event("someone/FastLED", trusted_only="false").pool)
+    def test_trusted_only_false_allows_non_pr_events(self) -> None:
+        self.assertFalse(self._pr_event("someone/FastLED", trusted_only="false").pool)
         self.assertTrue(run(settings(event="workflow_run", trusted_only="False"), FakeApi(page(runner(1))))[0].pool)
 
     def test_unrecognized_trusted_only_keeps_the_check(self) -> None:
@@ -781,6 +782,9 @@ class RouteSelection(unittest.TestCase):
         lease_id = "a" * 24
         for case in json.loads(fixture):
             with self.subTest(job=case["job"]):
+                if case["event"] in sp.PR_EVENTS:
+                    # These are checked locally before the Signal call.
+                    continue
                 dell = case["target"] == "dell"
                 labels = ["self-hosted", f"lease-{lease_id}"] if dell else ["ubuntu-latest"]
                 response = dict(target=case["target"], reason=case["reason"], runs_on=labels,
@@ -805,3 +809,102 @@ class RouteSelection(unittest.TestCase):
         self.assertFalse(decision.pool)
         self.assertEqual(json.loads(decision.runs_on), "ubuntu-latest")
         self.assertEqual(decision.reason, "signal_timeout")
+
+
+class DellFirstDefaults(unittest.TestCase):
+    def route_settings(self, **overrides):
+        config = settings(source="", owner="forge-ci", repository="forge-ci/example", labels='["linux-x64"]',
+                        git_ref="refs/heads/main", lease_job="test", oidc_token=TOKEN,
+                        oidc_url="https://runner.actions.githubusercontent.com/token")
+        return replace(config, **overrides)
+
+    def test_house_defaults_to_dell_after_cold_start(self):
+        lease_id = "a" * 24
+        pending = {"target": "hosted", "reason": "runner_starting", "runs_on": ["ubuntu-latest"],
+                   "lease_id": lease_id, "ttl_s": 0}
+        grant = dict(pending, target="dell", reason="granted", runs_on=["self-hosted", f"lease-{lease_id}"])
+        now = [0.0]
+
+        def post(url, token, body, timeout):
+            self.assertEqual(url, sp.ROUTE_URL)
+            self.assertLessEqual(timeout, 3)
+            if now[0] >= 105:
+                return grant
+            return pending if now[0] == 0 else {k: v for k, v in pending.items() if k != "lease_id"}
+
+        with (patch.object(sp, "lease_post", side_effect=post),
+              patch.object(sp.time, "monotonic", side_effect=lambda: now[0]),
+              patch.object(sp.time, "sleep", side_effect=lambda seconds: now.__setitem__(0, now[0] + seconds))):
+            decision = sp.select(self.route_settings(), FakeApi({"value": "signed-identity"}))
+        self.assertTrue(decision.pool)
+        self.assertEqual(json.loads(decision.runs_on), grant["runs_on"])
+        self.assertEqual(now[0], 105)
+
+    def test_fork_is_hosted_even_with_legacy_trust_override(self):
+        with tempfile.TemporaryDirectory() as directory:
+            event = Path(directory) / "event.json"
+            event.write_text(json.dumps({"pull_request": {
+                "head": {"repo": {"full_name": "contributor/example"}},
+            }}), encoding="utf-8")
+            config = self.route_settings(event="pull_request", event_path=str(event), trusted_only="false")
+            for source in ("", "route", "github", "lease"):
+                with self.subTest(source=source):
+                    fetch = FakeApi()
+                    decision = sp.select(replace(config, source=source), fetch)
+                    self.assertFalse(decision.pool)
+                    self.assertIn("fork", decision.reason)
+                    self.assertEqual(fetch.urls, [])
+
+    def test_unreachable_signal_uses_hosted_and_reports_timeout(self):
+        config = self.route_settings(fallback="ubuntu-24.04")
+        with patch.object(sp, "lease_post", side_effect=TimeoutError()) as post:
+            decision = sp.select(config, FakeApi({"value": "signed-identity"}))
+        post.assert_called_once()
+        self.assertEqual(post.call_args.args[-1], 3)
+        self.assertFalse(decision.pool)
+        self.assertEqual(json.loads(decision.runs_on), "ubuntu-24.04")
+        with tempfile.TemporaryDirectory() as directory:
+            summary = Path(directory) / "summary"
+            sp.publish(decision, {"GITHUB_STEP_SUMMARY": str(summary),
+                                  "GITHUB_OUTPUT": str(Path(directory) / "output")})
+            self.assertIn("signal_timeout", summary.read_text(encoding="utf-8"))
+
+    def test_cold_runner_timeout_releases_and_reports_the_reason(self):
+        lease_id = "b" * 24
+        now = [0.0]
+        pending = {"target": "hosted", "reason": "runner_starting",
+                   "runs_on": ["ubuntu-latest"], "lease_id": lease_id, "ttl_s": 0}
+
+        def post(url, token, body, timeout):
+            if url == sp.ROUTE_URL:
+                self.assertLessEqual(now[0] + timeout, 114)
+                return pending
+            self.assertEqual(url, f"{sp.LEDGER_URL}/{lease_id}/release")
+            now[0] += timeout
+            return {}
+
+        with (patch.object(sp, "lease_post", side_effect=post),
+              patch.object(sp.time, "monotonic", side_effect=lambda: now[0]),
+              patch.object(sp.time, "sleep", side_effect=lambda seconds: now.__setitem__(0, now[0] + seconds))):
+            decision = sp.select(self.route_settings(), FakeApi({"value": "signed-identity"}))
+        self.assertEqual(now[0], 117)
+        self.assertFalse(decision.pool)
+        with tempfile.TemporaryDirectory() as directory:
+            summary = Path(directory) / "summary"
+            sp.publish(decision, {"GITHUB_STEP_SUMMARY": str(summary),
+                                  "GITHUB_OUTPUT": str(Path(directory) / "output")})
+            self.assertIn("runner_start_timeout", summary.read_text(encoding="utf-8"))
+
+    def test_explicit_source_wins(self):
+        decision = sp.select(self.route_settings(source="github"),
+                             FakeApi(page(runner(1, labels=("linux-x64",)))))
+        self.assertTrue(decision.pool)
+        self.assertEqual(json.loads(decision.runs_on), ["linux-x64"])
+
+    def test_ci_full_and_macos_are_hosted_by_default(self):
+        for config in (replace(self.route_settings(), lease_job="ci-full"),
+                       self.route_settings(fallback="macos-latest")):
+            with self.subTest(config=config):
+                fetch = FakeApi()
+                self.assertFalse(sp.select(config, fetch).pool)
+                self.assertEqual(fetch.urls, [])

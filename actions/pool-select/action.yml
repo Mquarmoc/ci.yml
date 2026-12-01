@@ -22,14 +22,16 @@ inputs:
   token:
     description: >-
       Token that can list the owner's organization runners (GitHub App with
-      organization "Self-hosted runners: read"). With the default source, a
-      token selects the GitHub API probe and no token selects the signal.
+      organization "Self-hosted runners: read"). With source auto, a token selects the GitHub API probe and no token
+      selects the Signal capacity probe.
     required: false
     default: ""
   source:
     description: >-
-      Where capacity comes from. Empty or 'auto' (default): 'github' when a
-      token is given, else 'signal'. 'signal': GET status-url?org=<owner>, no
+      Empty (default): Dell-first Signal routing for FastLED, forge-ci,
+      obs-rust and talos-hq, with ci-full and hosted macOS kept hosted.
+      Elsewhere, empty behaves like 'auto'. 'auto': 'github' when a token
+      is given, else 'signal'. 'signal': GET status-url?org=<owner>, no
       token. 'github': list the org's runners with token (no token: hosted).
       'route': use Signal's routing decision with GitHub OIDC.
       'lease': reserve a runner with GitHub OIDC before committing to it.
